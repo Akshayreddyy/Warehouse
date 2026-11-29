@@ -1,0 +1,26 @@
+% ---------------------------------------------------------------------------
+% Benchmark numbers. Fill these from the two result grids that
+% benchmark/08_benchmark.sql prints, then recompile. Nothing else in the
+% paper needs to change. Values in red are still placeholders.
+% ---------------------------------------------------------------------------
+\newcommand{\tbd}{\textcolor{red}{\textbf{??}}}
+
+% Machine the benchmark ran on (one line)
+\newcommand{\BenchEnv}{\tbd} % e.g. SQL Server 2022 Developer (16.0.x), Windows 11, Intel i5-1235U, 16 GB RAM, NVMe SSD
+
+% Grid 1, 1x data (60,398 fact rows): median elapsed ms, baseline then star
+\newcommand{\QoneB}{\tbd}   \newcommand{\QoneS}{\tbd}   \newcommand{\QonePct}{\tbd}
+\newcommand{\QtwoB}{\tbd}   \newcommand{\QtwoS}{\tbd}   \newcommand{\QtwoPct}{\tbd}
+\newcommand{\QthreeB}{\tbd} \newcommand{\QthreeS}{\tbd} \newcommand{\QthreePct}{\tbd}
+\newcommand{\QfourB}{\tbd}  \newcommand{\QfourS}{\tbd}  \newcommand{\QfourPct}{\tbd}
+\newcommand{\QfiveB}{\tbd}  \newcommand{\QfiveS}{\tbd}  \newcommand{\QfivePct}{\tbd}
+% Grid 1, logical reads (average), baseline then star, summed over Q1-Q5
+\newcommand{\ReadsB}{\tbd}  \newcommand{\ReadsS}{\tbd}
+
+% Grid 2: whole workload
+\newcommand{\TotB}{\tbd}    \newcommand{\TotS}{\tbd}    \newcommand{\TotPct}{\tbd}
+% Same workload after 07_scale_up.sql (20x, about 1.21 M fact rows)
+\newcommand{\TotBx}{\tbd}   \newcommand{\TotSx}{\tbd}   \newcommand{\TotPctx}{\tbd}
+
+% Load times from etl.load_log (ms) for one full run_all.sql at 1x
+\newcommand{\LoadBronze}{\tbd} \newcommand{\LoadSilver}{\tbd} \newcommand{\LoadGold}{\tbd}

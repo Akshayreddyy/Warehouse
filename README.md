@@ -1,83 +1,63 @@
-# Data-Warehouse
+# CRM + ERP Sales Data Warehouse (SQL Server)
 
-## Project Overview
+A three-layer (bronze → silver → gold) data warehouse that turns six raw CSV
+exports from a CRM and an ERP system into a star schema ready for reporting.
 
-This project implements a Data Warehouse solution to centralize and organize data from CRM (Customer Relationship Management) and ERP (Enterprise Resource Planning) systems. The solution is designed to support analytics, reporting, and business intelligence by providing a clean, consistent, and scalable data foundation.
+Authors: Akshay Reddy Karasani, Ava Laulign. Worcester Polytechnic Institute, Database Management Systems.
 
-## Architecture
+## What it does
 
-The data warehouse follows a multi-layered architecture:
+| Layer  | Schema   | Purpose | Built by |
+|--------|----------|---------|----------|
+| Bronze | `bronze` | Raw copy of each CSV, loaded with `BULK INSERT` | `bronze.load_bronze` |
+| Silver | `silver` | Typed, cleaned, de-duplicated, keys aligned (rules R1–R17) | `silver.load_silver` |
+| Gold   | `gold`   | Star schema: `fact_sales`, `dim_customers`, `dim_products`, `dim_date` | `gold.load_gold` |
+| Audit  | `etl`    | `etl.load_log`: rows, duration and status for every table load | all procedures |
 
-- **Bronze Layer:** Raw data ingestion from CRM and ERP CSV files. Tables in this layer mirror the structure of the source files and serve as the initial landing zone for all incoming data.
-- **Silver Layer:** Staging and cleansing layer. Data from the bronze layer is validated, cleaned, and transformed as needed to ensure consistency and readiness for analytics or further transformation.
+Highlights
 
-## Folder Structure
+- One script rebuilds everything from the CSV files and then runs 20 quality checks.
+- Key alignment raises CRM→ERP customer matching from 40.3% / 0% to 100% / 100%.
+- Gold layer uses integer surrogate keys, an "unknown member" row (key -1) and a
+  clustered columnstore fact table.
+- A benchmark compares the star schema with query-time integration on five report
+  queries and verifies both return identical answers.
 
-# Data-Warehouse
+## Repository layout
 
-Data-Warehouse/
-├── Scripts/
-│ ├── Bronze_Layer/
-│ │ ├── ddl.sql # DDL scripts for Bronze layer table creation
-│ │ └── extraction.sql # Extraction/loading scripts for Bronze layer
-│ ├── Silver_Layer/
-│ │ ├── ddl.sql # DDL scripts for Silver layer table creation
-│ │ └── extraction.sql # Extraction/loading scripts for Silver layer
-├── README.md # Project documentation
-└── (Other files as needed)
+```
+Data/                      six source CSV files (source_crm/, source_erp/)
+scripts/
+  00_init_database.sql     database, schemas, etl.load_log   (drops the DB!)
+  bronze/01_ddl_bronze.sql
+  bronze/02_proc_load_bronze.sql
+  silver/03_ddl_silver.sql
+  silver/04_proc_load_silver.sql
+  gold/05_ddl_gold.sql
+  gold/06_proc_load_gold.sql
+  run_all.sql              runs all of the above, then the quality checks
+tests/quality_checks.sql   15 must-be-zero assertions + 5 informational counts
+benchmark/07_scale_up.sql  optional: multiply sales 20x for the scalability run
+benchmark/08_benchmark.sql baseline vs star schema timing harness
+docs/*.drawio              architecture, data flow, integration model, star schema
+```
 
-## Workflow
+## How to run (SQL Server 2017+ and SSMS)
 
-1. **Database Initialization:**  
-   Ensure the `DataWarehouse` database and required schemas (`bronze`, `silver`) exist.
+1. Copy the repository to `C:\Warehouse` (or anywhere the SQL Server service account can read).
+2. Open `scripts/run_all.sql` in SSMS, turn on **Query → SQLCMD Mode**, check the two
+   paths at the top, and press Execute.
+3. The last two result grids show the load log and the quality checks. Every
+   check marked `must_be_zero = 1` should say `PASS`.
+4. Benchmark: open `benchmark/08_benchmark.sql` and Execute. Copy both result grids.
+   Then run `07_scale_up.sql`, run `08_benchmark.sql` again, and copy grid 2.
+   To go back to the real data: `EXEC silver.load_silver; EXEC gold.load_gold;`
 
-2. **Bronze Layer Table Creation:**  
-   Run `Scripts/Brownze_Layer/ddl.sql` to create or reset all bronze layer tables.
+On Docker/Linux SQL Server, copy `Data/` into the container (for example
+`/var/opt/mssql/data/Warehouse/Data/`) and use that path.
 
-3. **Bronze Layer Data Loading:**  
-   Use `Scripts/Brownze_Layer/extration.sql` to load raw CSV data into the bronze tables.
+## Data and credit
 
-4. **Silver Layer Table Creation:**  
-   Run `Scripts/Silver_Layer/ddl.sql` to create or reset all silver layer tables.
-
-5. **Silver Layer Data Loading:**  
-   Use `Scripts/Silver_Layer/extration.sql` to transform and load data from bronze to silver tables.
-
-6. **Analysis & Reporting:**  
-   Use the silver layer as the foundation for further ETL, analytics, or reporting.
-
-## Table Summary
-
-| Layer  | Table Name               | Description                              | Source |
-| ------ | ------------------------ | ---------------------------------------- | ------ |
-| Bronze | bronze.crm_customer_info | CRM customer details                     | CRM    |
-| Bronze | bronze.crm_product_info  | CRM product information                  | CRM    |
-| Bronze | bronze.crm_sales_details | CRM sales transactions                   | CRM    |
-| Bronze | bronze.erp_cust_az12     | ERP customer demographics                | ERP    |
-| Bronze | bronze.erp_loc_a101      | ERP customer location details            | ERP    |
-| Bronze | bronze.erp_px_cat_g1v2   | ERP product category and maintenance     | ERP    |
-| Silver | silver.crm_customer_info | Cleaned CRM customer details             | CRM    |
-| Silver | silver.crm_product_info  | Cleaned CRM product information          | CRM    |
-| Silver | silver.crm_sales_details | Cleaned CRM sales transactions           | CRM    |
-| Silver | silver.erp_cust_az12     | Cleaned ERP customer demographics        | ERP    |
-| Silver | silver.erp_loc_a101      | Cleaned ERP customer location details    | ERP    |
-| Silver | silver.erp_px_cat_g1v2   | Cleaned ERP product category/maintenance | ERP    |
-
-## Key Features
-
-- **Automated Table Management:** Scripts to drop and recreate tables for clean data loads.
-- **Source Integration:** Handles both CRM and ERP data sources.
-- **Schema Alignment:** Table structures match source file formats for easy ingestion.
-- **Layered Cleansing:** Bronze for raw data, silver for cleaned/staged data.
-- **Extensible:** Easily add new tables or layers as requirements grow.
-
-## Notes
-
-- Some date fields are stored as `INT` for compatibility; consider converting to `DATE` if required.
-- There is a typo in the column name `mainteanane` (should be `maintenance`) in some tables—consider correcting for consistency.
-- Use `init.sql` if provided, to initialize database and schemas before running DDL scripts.
-
-## Author
-
-- [Karasani Akshay Reddy]
-# Warehouse
+The source files are the public CRM/ERP sample from
+[DataWithBaraa/sql-data-warehouse-project](https://github.com/DataWithBaraa/sql-data-warehouse-project)
+(MIT License), derived from Microsoft AdventureWorks.

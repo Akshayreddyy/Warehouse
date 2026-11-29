@@ -1,0 +1,357 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,shapes.multipart,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+
+\lstdefinestyle{tsql}{
+  language=SQL, basicstyle=\ttfamily\scriptsize, keywordstyle=\bfseries,
+  morekeywords={TRIM,LEAD,OVER,PARTITION,ROW_NUMBER,TRY_CAST,NULLIF,TRUNCATE,COLUMNSTORE,CLUSTERED},
+  columns=fullflexible, breaklines=true, frame=tb, framesep=2pt,
+  aboveskip=4pt, belowskip=2pt, xleftmargin=2pt, showstringspaces=false}
+
+\input{results.tex}
+
+\begin{document}
+
+\title{From Raw CSV Exports to a Star Schema: A Layered SQL Server Data Warehouse for Integrating CRM and ERP Sales Data}
+
+\author{
+\IEEEauthorblockN{Akshay Reddy Karasani}
+\IEEEauthorblockA{\textit{Worcester Polytechnic Institute}\\
+Worcester, MA, USA}
+\and
+\IEEEauthorblockN{Ava Laulign}
+\IEEEauthorblockA{\textit{Worcester Polytechnic Institute}\\
+Worcester, MA, USA}
+}
+
+\maketitle
+
+\begin{abstract}
+Small and mid-sized organizations often keep customers, products and sales in two systems that were never meant to talk to each other: a CRM that records orders and an ERP that holds demographics, locations and product categories. Both usually leave the building as flat CSV exports with their own key formats, codes and mistakes. This paper describes how we turned six such exports (about 116{,}000 rows in total) into a working data warehouse on Microsoft SQL Server. The design follows the bronze--silver--gold (medallion) layering: raw files land unchanged, a cleansing layer applies seventeen profiling-driven rules, and a gold layer exposes a Kimball-style star schema with integer surrogate keys and a clustered columnstore fact table. Every load is driven by stored procedures and recorded in an audit table, so the whole warehouse can be rebuilt from the files with a single script. Key alignment alone raised the share of CRM customers that could be matched to ERP records from 40.3\% and 0\% to 100\% for both ERP tables, and the post-load checks report zero orphaned fact rows and no revenue lost between layers. On a five-query reporting workload, the star schema cut median query time by \TotPct\% compared with integrating the cleaned tables at query time, with identical answers in both cases.
+\end{abstract}
+
+\begin{IEEEkeywords}
+data warehouse, ETL, medallion architecture, star schema, data quality, SQL Server, columnstore index
+\end{IEEEkeywords}
+
+%======================================================================
+\section{Introduction}
+%======================================================================
+A sales manager who asks ``which countries bought the most mountain bikes last year?'' is really asking three systems at once. The order lines live in the CRM. The customer's country is in an ERP location table, and the product category sits in a third file that also comes from the ERP. None of them shares a key format with the others. In the dataset we worked with, a CRM customer appears as \texttt{AW00011000}, the ERP location table calls the same person \texttt{AW-00011000}, and the ERP demographics table sometimes prefixes the identifier with \texttt{NAS}. A naive join between the raw files matches nobody at all in one case and only about four customers in ten in the other.
+
+Data warehousing exists to answer this kind of question once, centrally, rather than in every report \cite{inmon2005,kimball2013}. The idea is old, but the practical work has not changed much: someone has to profile the sources, decide what ``clean'' means, write the transformations, model the result for analysis, and prove that nothing was lost along the way \cite{chaudhuri1997,vassiliadis2009}.
+
+This paper documents that work for a CRM/ERP sales dataset on SQL Server. Our starting point was an earlier version of the project in which the raw tables existed but the load procedure, the cleansing layer and the analytical model did not. We completed the pipeline and added the measurement needed to judge it. The contributions are:
+\begin{itemize}
+  \item a three-layer warehouse (bronze, silver, gold) that is rebuilt end to end by stored procedures, with every table load timed and counted in an audit log;
+  \item a catalogue of seventeen cleansing rules derived from profiling the sources, each with the number of rows it affected (Table~\ref{tab:rules});
+  \item a physical star schema with surrogate keys, an ``unknown member'' row for referential safety, and a clustered columnstore fact table;
+  \item an automated set of twenty quality checks and a repeatable benchmark that compares the star schema against query-time integration and verifies that both return the same answers.
+\end{itemize}
+
+The rest of the paper is organized as follows. Section~\ref{sec:related} reviews related work. Section~\ref{sec:data} describes the sources and what profiling revealed. Section~\ref{sec:design} presents the architecture and Section~\ref{sec:impl} the implementation. Section~\ref{sec:eval} reports data-quality and performance results, Section~\ref{sec:disc} discusses limitations, and Section~\ref{sec:concl} concludes.
+
+%======================================================================
+\section{Background and Related Work}\label{sec:related}
+%======================================================================
+\subsection{Warehouse design}
+Inmon defines a warehouse as a subject-oriented, integrated, time-variant and non-volatile collection of data that supports decisions \cite{inmon2005}. Kimball and Ross take a more bottom-up view built around dimensional models: facts that record business events and dimensions that describe them, joined in a star \cite{kimball2013}. Chaudhuri and Dayal's survey remains a good summary of why such models suit OLAP workloads, namely wide scans, heavy aggregation and few updates \cite{chaudhuri1997}. We follow Kimball for the analytical layer because the business questions in our requirements (revenue by product, customer and period) map naturally to a single sales fact.
+
+\subsection{ETL and layered architectures}
+Extract--transform--load is usually the most expensive part of a warehouse project, both to build and to maintain \cite{kimball2004,vassiliadis2009}. Simitsis \emph{et al.} treat an ETL flow as a graph of activities that can be reordered and optimized like a query plan \cite{simitsis2005}. More recently, lakehouse platforms popularized the \emph{medallion} pattern, in which data moves through bronze (raw), silver (validated) and gold (business-ready) layers so that each step can be audited and replayed \cite{armbrust2021,medallion}. Nothing in that pattern requires a data lake, and we apply it inside a single relational database as three schemas.
+
+\subsection{Data quality}
+Rahm and Do classify cleaning problems into single-source and multi-source issues at both the schema and instance level \cite{rahm2000}. Our sources show almost every category they list: missing values, duplicates, illegal values, inconsistent codes and, most importantly for integration, conflicting key representations across sources. Wang and Strong argue that quality should be judged by fitness for the consumer \cite{wang1996}. That view shaped one of our decisions: we flag implausible but possible values (e.g., customers born before 1924) instead of deleting them.
+
+\subsection{Physical design for analytics}
+Column-oriented storage reads only the columns a query touches and compresses them well, which favors the scan-and-aggregate shape of star queries \cite{abadi2008}. SQL Server added columnstore indexes with batch-mode execution for this reason \cite{larson2011,mscolumnstore}. Star-schema benchmarks such as SSB \cite{oneil2009} show how much physical layout can matter. Our benchmark is far smaller, but it asks the same question for this project: does the modeled, column-stored gold layer beat simply joining the cleaned tables on demand?
+
+%======================================================================
+\section{Source Data and Profiling}\label{sec:data}
+%======================================================================
+The dataset is the public CRM/ERP sample distributed with an open-source SQL Server training project (MIT license) \cite{baraa}, itself derived from Microsoft's AdventureWorks bicycle retailer. It consists of six CSV files, summarized in Table~\ref{tab:sources}. Sales run from 29~December~2010 to 28~January~2014 and cover 27{,}659 distinct orders.
+
+\begin{table}[t]
+\centering
+\caption{Source files}
+\label{tab:sources}
+\begin{tabular}{@{}llrl@{}}
+\toprule
+System & File & Rows & Content \\
+\midrule
+CRM & \texttt{cust\_info}     & 18{,}493 & customer master \\
+CRM & \texttt{prd\_info}      & 397      & product versions \\
+CRM & \texttt{sales\_details} & 60{,}398 & order lines \\
+ERP & \texttt{CUST\_AZ12}     & 18{,}484 & birth date, gender \\
+ERP & \texttt{LOC\_A101}      & 18{,}484 & country \\
+ERP & \texttt{PX\_CAT\_G1V2}  & 37       & category, subcategory \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Before writing any transformation we profiled every column for nulls, distinct values, ranges and cross-file key overlap. The findings that shaped the design were:
+\begin{itemize}
+  \item \textbf{Keys disagree across systems.} ERP location IDs contain a hyphen that the CRM key lacks, so a direct join matched 0 of 18{,}484 rows. In the demographics table, 11{,}042 IDs carry a \texttt{NAS} prefix; a direct join matched only 7{,}448 rows (40.3\%).
+  \item \textbf{Product history is broken.} Product rows are versioned, but 200 of 397 versions have an end date earlier than their start date.
+  \item \textbf{Sales arithmetic does not always hold.} 23 lines have a sales amount that is missing, non-positive, or not equal to quantity $\times$ price, and 12 lines have a missing or non-positive price. Order dates are stored as \texttt{yyyymmdd} integers, and 19 of them are zero or malformed.
+  \item \textbf{Codes are inconsistent.} Gender appears as \texttt{M}, \texttt{Male}, \texttt{M\textvisiblespace} and blank. Countries appear as \texttt{DE}, \texttt{US}, \texttt{USA}, \texttt{United States} and whitespace.
+  \item \textbf{The customer master has duplicates.} Five customer IDs appear more than once and three rows have no ID.
+\end{itemize}
+
+%======================================================================
+\section{Architecture and Design}\label{sec:design}
+%======================================================================
+Fig.~\ref{fig:arch} shows the architecture. All three layers live in one SQL Server database named \texttt{DataWarehouse}, separated by schema, with a fourth schema (\texttt{etl}) for the audit log.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  >={Stealth[length=2mm]},
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=9mm, text width=#1},
+  box/.default=28mm,
+  layer/.style={draw, rounded corners=4pt, inner sep=5pt},
+]
+\node[box=17mm, fill=gray!8] (crm) {\textbf{CRM}\\3 CSV files};
+\node[box=17mm, fill=gray!8, below=6mm of crm] (erp) {\textbf{ERP}\\3 CSV files};
+
+\node[box=27mm, fill=red!6, right=8mm of crm, yshift=-7.5mm] (b) {\textbf{Bronze}\\6 raw tables\\\texttt{BULK INSERT}, full reload};
+\node[box=30mm, fill=blue!6, right=11mm of b] (s) {\textbf{Silver}\\6 typed tables\\17 cleansing rules\\CRM$\leftrightarrow$ERP key alignment};
+\node[box=34mm, fill=green!8, right=9mm of s] (g) {\textbf{Gold}\\star schema: \texttt{fact\_sales} +\\3 dimensions, surrogate keys,\\clustered columnstore};
+\node[box=17mm, fill=gray!8, right=8mm of g, yshift=7.5mm] (bi) {BI dashboards};
+\node[box=17mm, fill=gray!8, right=8mm of g, yshift=-7.5mm] (sql) {Ad-hoc SQL};
+
+\node[box=100mm, fill=yellow!12, below=5mm of s] (log) {\texttt{etl.load\_log}: batch, table, rows loaded, duration, status, error};
+
+\draw[->] (crm.east) -- (b.west |- crm.east);
+\draw[->] (erp.east) -- (b.west |- erp.east);
+\draw[->] (b) -- node[above,font=\scriptsize]{cleanse} (s);
+\draw[->] (s) -- node[above,font=\scriptsize]{model} (g);
+\draw[->] (g.east) -- (bi.west);
+\draw[->] (g.east) -- (sql.west);
+\draw[->, dashed] (b.south) -- (b.south |- log.north);
+\draw[->, dashed] (s.south) -- (log.north);
+\draw[->, dashed] (g.south) -- (g.south |- log.north);
+
+\begin{scope}[on background layer]
+\node[layer, dashed, fit=(b)(s)(g)(log), label={[font=\footnotesize\bfseries]above:SQL Server database \texttt{DataWarehouse}}] {};
+\end{scope}
+\end{tikzpicture}
+\caption{Layered architecture. Each arrow between layers is a stored procedure; every table load writes one row to the audit log.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Bronze: land first, judge later}
+Bronze tables mirror the files column for column. Types are deliberately permissive (dates stay as raw integers, strings are not trimmed) so that a bad value never stops a load. This leaves a faithful copy of each file to return to whenever a cleansing rule turns out to be wrong. Loads are full truncate-and-reload, which suits the batch exports and keeps the procedure idempotent.
+
+\subsection{Silver: one place for every fix}
+Silver holds the same six entities with proper types, trimmed and decoded values, and an audit timestamp. Two columns are derived here: the category key that links CRM products to the ERP category table, and a product key that matches the one used on sales lines. Putting every correction in this layer means the gold layer can be pure modeling with no special cases.
+
+\subsection{Gold: model for the questions}
+The gold layer is a star schema (Fig.~\ref{fig:star}) with one fact table at order-line grain and three dimensions. \texttt{dim\_customers} merges the CRM master with both ERP tables. \texttt{dim\_products} keeps only the current version of each product, since the requirements asked for the latest view and not history. \texttt{dim\_date} is generated from the range of sales dates and is used in three roles (order, ship and due).
+
+Three design choices matter for both correctness and speed:
+\begin{enumerate}
+  \item \emph{Integer surrogate keys.} Dimensions get dense \texttt{INT} keys, so fact-to-dimension joins compare four-byte integers instead of variable-length Unicode strings.
+  \item \emph{Unknown member.} Each dimension contains a row with key $-1$. A fact row whose customer or product cannot be resolved points there rather than being dropped by an inner join, and a quality check counts such rows.
+  \item \emph{Column storage.} The fact table carries a clustered columnstore index, while the small dimensions keep clustered B-tree primary keys plus a unique index on the business key.
+\end{enumerate}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize, >={Stealth[length=1.6mm]},
+  tbl/.style={draw, rectangle split, rectangle split parts=2, rounded corners=1pt,
+              align=left, text width=#1, inner sep=2.5pt},
+  tbl/.default=36mm]
+\node[tbl, fill=blue!6] (c) at (-2.15,0) {\textbf{gold.dim\_customers}\nodepart{two}
+customer\_key (PK)\\ customer\_id, customer\_number\\ first\_name, last\_name\\ country, gender\\ marital\_status, birthdate\\ create\_date};
+\node[tbl, fill=blue!6] (p) at (2.15,0) {\textbf{gold.dim\_products}\nodepart{two}
+product\_key (PK)\\ product\_id, product\_number\\ product\_name, product\_line\\ category, subcategory\\ maintenance, cost\\ start\_date};
+\node[tbl=40mm, fill=green!8, anchor=north] (f) at ($(c.south)!0.5!(p.south)+(0,-7mm)$) {\textbf{gold.fact\_sales}\nodepart{two}
+order\_number\\ product\_key (FK), customer\_key (FK)\\ order\_date\_key (FK)\\ ship\_date\_key, due\_date\_key (FK)\\ sales\_amount, quantity, price};
+\node[tbl=40mm, fill=blue!6, below=6mm of f] (d) {\textbf{gold.dim\_date}\nodepart{two}
+date\_key (PK, yyyymmdd)\\ full\_date, year, quarter, month\\ day\_of\_week, is\_weekend};
+\draw[->] (c.south) -- ([xshift=5mm]f.north west);
+\draw[->] (p.south) -- ([xshift=-5mm]f.north east);
+\draw[->] (d.north) -- node[right]{3 roles} (f.south);
+\end{tikzpicture}
+\caption{Gold-layer star schema. Arrows point from dimension to fact (one-to-many).}
+\label{fig:star}
+\end{figure}
+
+%======================================================================
+\section{Implementation}\label{sec:impl}
+%======================================================================
+The warehouse is written entirely in T-SQL for SQL Server 2017 or later (the code uses \texttt{TRIM} and \texttt{CREATE OR ALTER}) and is organized as seven numbered scripts plus a driver, \texttt{run\_all.sql}, that executes them in order and then runs the quality checks. The diagrams were drawn in Draw.io and are kept in the repository next to the code.
+
+\subsection{Ingestion}
+\texttt{bronze.load\_bronze} takes the data folder as a parameter and loops over the six files. For each one it truncates the target, runs \texttt{BULK INSERT} with \texttt{TABLOCK} for minimal logging \cite{msbulk}, counts the rows, and records start time, end time and status in \texttt{etl.load\_log}. A failure is logged with its error message and re-raised, so a broken file never produces a silently half-loaded layer.
+
+\subsection{Cleansing rules}
+Table~\ref{tab:rules} lists the seventeen silver rules and how many source rows each one touched. Most are single-column fixes, but a few deserve a word.
+
+\emph{Deduplication (R2)} keeps the most recent record per customer using \texttt{ROW\_NUMBER()} ordered by creation date. \emph{Product history (R9)} is rebuilt rather than patched: the end date of each version becomes the day before the next version starts.
+\begin{lstlisting}[style=tsql]
+CAST(DATEADD(DAY, -1,
+  LEAD(prd_start_dt) OVER (
+    PARTITION BY SUBSTRING(prd_key, 7, LEN(prd_key))
+    ORDER BY prd_start_dt)) AS DATE) AS prd_end_dt
+\end{lstlisting}
+\emph{Sales repair (R11, R12)} trusts quantity and price over the stored total. If the total is missing or inconsistent it is recomputed, and a missing price is derived from the total. \emph{Key alignment (R13, R16)} strips the \texttt{NAS} prefix and the hyphen so that all three customer files share one key.
+
+\begin{table}[t]
+\centering
+\caption{Silver cleansing rules and rows affected}
+\label{tab:rules}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lp{58mm}r@{}}
+\toprule
+ID & Rule & Rows \\
+\midrule
+R1  & Drop customer rows with no ID                         & 3 \\
+R2  & Keep latest record per duplicated customer ID          & 6 \\
+R3  & Trim spaces from first/last names                      & 29 \\
+R4  & Decode marital status (S/M $\to$ Single/Married)       & all \\
+R5  & Decode CRM gender; unknown $\to$ \texttt{n/a}          & 4{,}569 n/a \\
+R6  & Split product key into category ID and product key     & 397 \\
+R7  & Missing product cost $\to$ 0                           & 2 \\
+R8  & Decode product line; unknown $\to$ \texttt{n/a}        & 17 n/a \\
+R9  & Rebuild end dates from next version's start            & 200 \\
+R10 & Integer \texttt{yyyymmdd} $\to$ \texttt{DATE}; invalid $\to$ NULL & 19 \\
+R11 & Recompute inconsistent sales amount                    & 23 \\
+R12 & Derive missing or non-positive price                   & 12 \\
+R13 & Strip \texttt{NAS} prefix from ERP customer ID         & 11{,}042 \\
+R14 & Future birth date $\to$ NULL                           & 16 \\
+R15 & Normalize gender spellings                             & 1{,}485 \\
+R16 & Remove hyphen from ERP location ID                     & 18{,}484 \\
+R17 & Map country codes; blank $\to$ \texttt{n/a}            & 4{,}994 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Integration and modeling}
+\texttt{gold.load\_gold} builds the date dimension, then the customer and product dimensions, then the fact table. Customer gender follows a simple precedence rule: the CRM value wins, and the ERP value is used only when the CRM has none. Before reloading, the procedure drops the columnstore index so that rows go into a heap quickly, and it recreates the index once the fact table is full. Fact rows resolve surrogate keys through left joins and fall back to the unknown member.
+
+\subsection{Verification}
+\texttt{tests/quality\_checks.sql} runs twenty checks after every build. Fifteen are assertions that must return zero (for example, no duplicate surrogate keys, no fact rows on the unknown member, no difference in row count or revenue between silver and gold). The other five are informational counts that describe the data rather than a defect, such as customers whose country is unknown in every source.
+
+%======================================================================
+\section{Evaluation}\label{sec:eval}
+%======================================================================
+\subsection{Data quality and integration}
+Table~\ref{tab:quality} summarizes the outcome. The silver customer table holds 18{,}484 unique customers. All of them now match a row in both ERP tables, up from 40.3\% and 0\% before key alignment (Fig.~\ref{fig:match}). The CRM was missing gender for 4{,}569 customers; the ERP filled 4{,}554 of these, leaving 15 truly unknown. We also found 57 customers whose two systems disagree on gender. Our rule keeps the CRM value, but this is a business decision that we flag rather than hide.
+
+All 60{,}398 sales lines reach the fact table, every one resolves to a real customer and a current product, and total revenue (29{,}356{,}250) is identical in silver and gold. Seven current products have a category prefix (\texttt{CO\_PE}) that the ERP category table does not contain, so they carry \texttt{n/a} for category. Their sales are still counted.
+
+\begin{table}[t]
+\centering
+\caption{Data-quality outcome after a full build}
+\label{tab:quality}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Measure & Value \\
+\midrule
+Customers (silver / \texttt{dim\_customers})           & 18{,}484 \\
+Current products in \texttt{dim\_products}             & 295 \\
+Fact rows (silver / gold)                             & 60{,}398 / 60{,}398 \\
+Fact rows on unknown customer or product              & 0 \\
+Revenue difference, silver vs.\ gold                  & 0 \\
+Assertion checks passed                               & 15 / 15 \\
+Customers with gender still unknown                   & 15 \\
+Customers with country unknown                        & 337 \\
+Sales lines with unusable order date                  & 19 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\columnwidth, height=40mm,
+  ybar, bar width=9pt, ymin=0, ymax=128, ytick={0,25,50,75,100},
+  ylabel={CRM customers matched (\%)}, ylabel style={font=\footnotesize},
+  symbolic x coords={Demographics (AZ12), Location (A101)},
+  xtick=data, tick label style={font=\footnotesize},
+  nodes near coords, nodes near coords style={font=\scriptsize},
+  legend style={font=\scriptsize, at={(0.5,1.02)}, anchor=south, legend columns=2, draw=none},
+  enlarge x limits=0.45]
+\addplot[fill=red!35] coordinates {(Demographics (AZ12),40.3) (Location (A101),0)};
+\addplot[fill=green!45] coordinates {(Demographics (AZ12),100) (Location (A101),100)};
+\legend{Raw keys (bronze), Aligned keys (silver)}
+\end{axis}
+\end{tikzpicture}
+\caption{Share of CRM customers that join to each ERP table before and after key alignment (R13, R16).}
+\label{fig:match}
+\end{figure}
+
+\subsection{Query performance}
+\emph{Setup.} We compared two ways of answering the same five reporting questions (Table~\ref{tab:perf}). The \emph{baseline} joins the cleaned silver tables at query time on their \texttt{NVARCHAR} business keys, applying the same integration logic (gender precedence, current-product filter, category lookup) inside each query. These tables are heaps without indexes, which is how the project stood before the gold layer existed. The \emph{star} variant asks the same questions of the gold schema. Each query ran once to warm the buffer pool and then ten timed times. We report the median elapsed time and read CPU time and logical reads from the session's own row in \texttt{sys.dm\_exec\_requests}. The harness also stores each variant's answers and checks them with \texttt{EXCEPT}; the two variants returned identical results for all five queries. Tests ran on \BenchEnv.
+
+\begin{table}[t]
+\centering
+\caption{Median elapsed time (ms), 60{,}398 fact rows}
+\label{tab:perf}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+ & Question & Baseline & Star & Saved \\
+\midrule
+Q1 & Revenue by year and category      & \QoneB   & \QoneS   & \QonePct\% \\
+Q2 & Top 10 customers, with country    & \QtwoB   & \QtwoS   & \QtwoPct\% \\
+Q3 & Revenue by country and gender     & \QthreeB & \QthreeS & \QthreePct\% \\
+Q4 & Monthly revenue, Mountain, 2013   & \QfourB  & \QfourS  & \QfourPct\% \\
+Q5 & Avg.\ days to ship by subcategory & \QfiveB  & \QfiveS  & \QfivePct\% \\
+\midrule
+\multicolumn{2}{@{}l}{Whole workload (sum of medians)} & \TotB & \TotS & \TotPct\% \\
+\multicolumn{2}{@{}l}{Whole workload, 20$\times$ data (1.21\,M rows)} & \TotBx & \TotSx & \TotPctx\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{Results.} Across the workload, the star schema reduced total median elapsed time from \TotB\,ms to \TotS\,ms, a saving of \TotPct\%. Logical reads fell from \ReadsB{} to \ReadsS{} pages summed over the five queries. Because the real dataset is small enough that both variants finish quickly, we repeated the run after replicating every sales line twenty times (about 1.21 million rows); there the saving was \TotPctx\%.
+
+The gains come from three sources that are hard to separate completely. The baseline does more joins per query, since the ERP tables must be joined every time. Its joins compare Unicode strings instead of integers. And it scans every column of a row-stored heap, whereas the columnstore reads only the few columns a query uses, in compressed form and in batch mode \cite{abadi2008,larson2011}. Q2 and Q3, which touch the customer side and therefore pay for two extra ERP joins in the baseline, are where we expected the largest difference.
+
+\subsection{Load cost}
+The improvement in reads is paid for at load time. A full rebuild at the original size took \LoadBronze\,ms for bronze, \LoadSilver\,ms for silver and \LoadGold\,ms for gold, including the columnstore rebuild, as recorded in \texttt{etl.load\_log}. For a nightly batch this cost is negligible. For a feed that changes every few minutes, full reloads would have to give way to incremental loads.
+
+%======================================================================
+\section{Discussion and Limitations}\label{sec:disc}
+%======================================================================
+\emph{Which rules are business decisions?} Several fixes are judgment calls, not facts. Recomputing a sales amount from quantity and price assumes the line items are right and the total is wrong. Letting the CRM override the ERP on gender assumes the CRM is the system of record. These choices are written down next to the code with a rule ID, so a business owner can review and change them without reading the whole procedure.
+
+\emph{No history.} The gold layer keeps only current products and current customer attributes, which matches the stated requirements. A slowly changing dimension of type~2 \cite{kimball2013} would be needed to report sales against the product price or category in force at the time of sale. The silver layer already holds the corrected version history, so this is an extension, not a redesign.
+
+\emph{Full reloads.} Truncate-and-reload is simple and safe at this size but will not scale to large, frequently changing sources. Change data capture or a watermark on source timestamps would be the next step.
+
+\emph{Benchmark scope.} The workload has five queries on a single machine, and the scaled run duplicates existing rows rather than generating new distributions. The comparison isolates the effect of modeling and physical design on this dataset; it is not a general claim about SQL Server or about star schemas.
+
+\emph{Dataset provenance.} The source files come from a public teaching dataset \cite{baraa}. The pipeline, rules, checks and benchmark described here are our own, but readers should not treat the data as a real company's records.
+
+%======================================================================
+\section{Conclusion}\label{sec:concl}
+%======================================================================
+We built a three-layer data warehouse in SQL Server that turns six inconsistent CRM and ERP exports into a single star schema. Most of the effort went into the unglamorous middle: profiling the sources and writing seventeen explicit cleansing rules, two of which alone moved customer matching from as low as 0\% to 100\%. The gold layer then made the reporting workload \TotPct\% faster than integrating the same clean data at query time, without changing a single answer. Every step is scripted, logged and checked, so the whole warehouse can be rebuilt and verified from the raw files in one run. Natural next steps are type~2 history for products and customers, incremental loading, and a semantic layer for a BI tool on top of the gold schema.
+
+\section*{Acknowledgment}
+The source dataset and the initial project structure follow the open-source SQL data warehouse project by B.~Khatib Salkini \cite{baraa}, released under the MIT license.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
